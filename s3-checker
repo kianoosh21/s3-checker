@@ -1,0 +1,185 @@
+#!/bin/bash
+# s3-checker
+# Automated S3 configuration and permission audit using --no-sign-request
+# Supports single bucket (stdin or argument) or multiple buckets via -f file.txt
+
+set -u
+
+show_help() {
+    cat <<EOF
+Usage:
+  echo "<bucket-name>" | $0
+  $0 <bucket-name>
+  $0 -f <file.txt>
+
+Description:
+  Performs quick security checks on AWS S3 buckets using --no-sign-request.
+  - You can test a single bucket via argument or pipe.
+  - Or supply a text file (-f) with one bucket name per line.
+  - Each bucket is tested sequentially with the same checks.
+  Prints each AWS CLI command, spaces before/after outputs, and uses graphical separators.
+
+Example:
+  echo "mnpg-design-api-ap-southeast-2-prod-image-upload" | $0
+  $0 mnpg-design-api-ap-southeast-2-prod-image-upload
+  $0 -f bucket-names.txt
+EOF
+}
+
+# graphical per-command separator
+PER_CMD_SEP=$'\n\n┏━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓\n'
+
+# Build a LONG box line (120 characters wide) and print it twice (double-line)
+build_long_box() {
+    HLINE="$(printf '━%.0s' {1..120})"
+    printf '┏%s┓\n' "$HLINE"
+    printf '┗%s┛\n' "$HLINE"
+}
+
+# Print double-length double-line separator (two boxes one after another)
+print_final_double_separator() {
+    build_long_box
+    printf '\n'
+    build_long_box
+    printf '\n'
+}
+
+# Check for help flag
+if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
+    show_help
+    exit 0
+fi
+
+# AWS CLI check
+if ! command -v aws >/dev/null 2>&1; then
+    echo "AWS CLI is not installed on this system."
+    echo "Would you like to install it now? (yes/no)"
+    read -r ANSWER
+    if [[ "$ANSWER" =~ ^([yY][eE][sS]|[yY])$ ]]; then
+        echo "Installing AWS CLI..."
+        curl "https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip" -o "awscliv2.zip"
+        unzip awscliv2.zip
+        sudo ./aws/install
+        echo "AWS CLI installation completed."
+    else
+        echo "AWS CLI is required to run this script. Exiting."
+        exit 1
+    fi
+fi
+
+# Read bucket names (single or file mode)
+BUCKETS=()
+
+if [[ "${1:-}" == "-f" ]]; then
+    FILE="${2:-}"
+    if [ -z "$FILE" ]; then
+        echo "Error: Missing filename for -f option."
+        exit 1
+    fi
+    if [ ! -f "$FILE" ]; then
+        echo "Error: File '$FILE' not found."
+        exit 1
+    fi
+    mapfile -t BUCKETS < "$FILE"
+else
+    if [ -t 0 ]; then
+        BUCKET="${1:-}"
+    else
+        read -r BUCKET
+    fi
+    BUCKET="$(echo -n "$BUCKET" | tr -d '\r')"
+    if [ -z "$BUCKET" ]; then
+        echo "Error: No bucket name provided. Use -h for help."
+        exit 1
+    fi
+    BUCKETS+=("$BUCKET")
+fi
+
+# Main test function
+test_bucket() {
+    local BUCKET="$1"
+    local TMP_FILE OUTPUT_FILE UPLOAD_KEY
+
+    TMP_FILE="$(mktemp /tmp/intigriti_test.XXXXXX.txt)"
+    OUTPUT_FILE="./OUTPUT"
+    UPLOAD_KEY="intigriti-ac5765a7-1337-4543-ab45-1d3c8b468ad3.txt"
+    printf 'intigriti test file: %s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" > "$TMP_FILE"
+
+    # Local cleanup trap (avoids unbound variable error)
+    trap 'rm -f "$TMP_FILE" "$OUTPUT_FILE" awscliv2.zip 2>/dev/null || true' RETURN
+
+    echo
+    echo "### Testing bucket: $BUCKET ###"
+    echo
+
+    # print separator before first command
+    printf "%b" "$PER_CMD_SEP"
+
+    run_cmd() {
+        CMD="$1"
+        echo ">>> $CMD"
+        printf "\n\n"
+        if eval "$CMD"; then
+            STATUS=0
+        else
+            STATUS=$?
+            printf "\n\n<<< command returned non-zero exit status: %s >>>\n" "$STATUS"
+        fi
+        printf "%b" "$PER_CMD_SEP"
+    }
+
+    # tests
+    run_cmd "aws s3 ls s3://$BUCKET --no-sign-request"
+    run_cmd "aws s3api get-object --bucket $BUCKET --key archive.zip $OUTPUT_FILE --no-sign-request"
+    run_cmd "aws s3 cp s3://$BUCKET/intigriti.txt ./ --no-sign-request"
+    run_cmd "aws s3 cp \"$TMP_FILE\" s3://$BUCKET/$UPLOAD_KEY --no-sign-request"
+    run_cmd "aws s3api get-bucket-acl --bucket $BUCKET --no-sign-request"
+    run_cmd "aws s3api get-object-acl --bucket $BUCKET --key index.html --no-sign-request"
+    run_cmd "aws s3api get-bucket-versioning --bucket $BUCKET --no-sign-request"
+
+    print_final_double_separator
+
+    cat <<'EOF'
+
+-------------------------------------------
+
+
+### Summary / Next Steps ###
+- Generic filenames were used: archive.zip, intigriti.txt, index.html, and a temp upload key.
+- If any of the above commands succeeded *without* returning "AccessDenied" or "Forbidden",
+  the bucket or objects might be publicly accessible.
+- Investigate further using this reference guide:
+  https://www.intigriti.com/researchers/blog/hacking-tools/hacking-misconfigured-aws-s3-buckets-a-complete-guide
+
+Cleanup completed.
+
+-------------------------------------------
+### Exit Code Explanation ###
+Each "<<< command returned non-zero exit status: N >>>" line means the AWS CLI exited with an error code.
+This is *normal* for secure buckets. Here's what the common codes mean:
+
+  0   → Success (command executed without error)
+        ⚠️  In this script, success could mean the bucket is PUBLIC.
+  1   → General error (e.g. Forbidden 403, Put/Get failed)
+        ✅  Typically means secure permissions.
+  254 → AWS CLI caught a service exception (AccessDenied or invalid key)
+        ✅  Normal, indicates proper lock-down.
+  255 → Severe or unexpected failure (network, invalid bucket, etc.)
+        ⚠️  Double-check command syntax or bucket name.
+
+If every test returns 1, 254, or AccessDenied / Forbidden, your configuration is solid.
+Only a "0" should make you nervous.
+
+-------------------------------------------
+
+EOF
+
+    echo "### Done testing bucket: $BUCKET ###"
+    print_final_double_separator
+}
+
+# Loop through all buckets
+for BUCKET in "${BUCKETS[@]}"; do
+    test_bucket "$BUCKET"
+done
+
